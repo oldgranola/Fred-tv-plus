@@ -1,6 +1,6 @@
 # Fred TV Plus custom modification of Fred TV https://github.com/fredolx/open-tv (Formerly Open TV)
 # Added custom list creation in addition to 'favorites' onto Fred TV for experimental purposes and self use
-Note: Custom list creation feature addition is not on the AUR or Flathub version maintained by Freodolx
+Note: Custom list creation feature addition is not on the AUR or Flathub version maintained by Fredolx
 Note: The rest below is from the original repo author fredolx at the url above.
 
 Completely rewritten to accommodate new features and to be even speedier, Fred TV has been carefully crafted to deliver the best IPTV experience.
@@ -89,7 +89,7 @@ docker run --rm -it \
 
 
 ## Feedback
-Feel free to submit any kind of feedback by creating a new issue at the currend fred-tv maintainer's git https://github.com/fredolx/open-tv
+Feel free to submit any kind of feedback by creating a new issue at the current fred-tv maintainer's git https://github.com/fredolx/open-tv
 
 ## Hotkeys
 * F1: Help
