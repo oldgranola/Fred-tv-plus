@@ -49,7 +49,7 @@ flatpak-repo/
 fred-tv-plus.flatpak
 build-flatpak-testing/
 flatpak-repo-testing/
-*.flatpak
+fred-tv-plus-testing.flatpak
 .flatpak-builder/
 .flatpak-builder-testing/
 flatpak-repo/
