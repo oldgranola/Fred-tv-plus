@@ -47,6 +47,10 @@ flatpak/npm-cache/
 build-flatpak/
 flatpak-repo/
 fred-tv-plus.flatpak
+build-flatpak-testing/
+flatpak-repo-testing/
+*.flatpak
 .flatpak-builder/
+.flatpak-builder-testing/
 flatpak-repo/
 dist/

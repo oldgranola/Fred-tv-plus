@@ -27,6 +27,11 @@
   </categories>
   <launchable type="desktop-id">io.github.oldgranola.open-tv.desktop</launchable>
   <releases>
+    <release version="1.9.3" date="2026-12-06">
+      <description>
+        <p>GNOME 51 runtime, bundled mpv, ffmpeg and yt-dlp, own name in menu and panel.</p>
+      </description>
+    </release>
     <release version="1.9.2" date="2026-03-13">
       <description>
         <p>Fred TV Plus personal fork with additional GUI features.</p>
