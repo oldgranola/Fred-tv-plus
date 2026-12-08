@@ -1,7 +1,10 @@
-# Fred TV Plus custom modification of Fred TV https://github.com/fredolx/open-tv (Formerly Open TV)
-# Added custom list creation in addition to 'favorites' onto Fred TV for experimental purposes and self use
-Note: Custom list creation feature addition is not on the AUR or Flathub version maintained by Fredolx
-Note: The rest below is from the original repo author fredolx at the url above.
+# Fred TV Plus
+### A personal, unofficial modification of [Fred TV](https://github.com/Fredolx/open-tv) (formerly Open TV) by Frederic Lachapelle ([@Fredolx](https://github.com/Fredolx))
+
+Fred TV Plus adds custom channel lists (in addition to Favorites) for my own experimental use. I am not the author of Fred TV and this fork is not affiliated with or endorsed by Fredolx.
+
+- The custom lists feature is only in this fork. It is not in the official Flathub, AUR, Microsoft Store, App Store or Google Play versions.
+- **Everything below this section is copied from the original Fred TV README.** The store links, features, donation requests and crypto addresses all belong to Fredolx and his project, not to me.
 
 Completely rewritten to accommodate new features and to be even speedier, Fred TV has been carefully crafted to deliver the best IPTV experience.
 
@@ -21,8 +24,17 @@ Completely rewritten to accommodate new features and to be even speedier, Fred T
   <img src="https://raw.githubusercontent.com/Fredolx/open-tv/refs/heads/main/readme_imgs/gplay.png">
 </a>
 
-# This project NEEDS your help. Please consider donating on [Github](https://github.com/sponsors/Fredolx), [Paypal](https://paypal.me/fredolx) or directly by [crypto](#donate-crypto-thank-you)
-I've been developing and maintaining this project alone and for entirely for free over the past 2 years. I am in dire need of support to continue developing this project. I've never added annoying donation pop-ups or anything of the sort to make sure you have the fastest and cleanest IPTV experience and I'm committed to keep this project FREE & OPEN-SOURCE. To keep that commitment, I need your support!
+## Support the original developer, Fredolx
+
+> **Note from the Fred TV Plus fork:** the appeal below was written by **Fredolx**, the creator of Fred TV. Donations through these links go to **him** and support **his** work on the original project at [github.com/Fredolx/open-tv](https://github.com/Fredolx/open-tv). They do not support this fork, and I do not accept donations for it.
+
+*Quoted from the original Fred TV README:*
+
+> **This project NEEDS your help. Please consider donating on [Github](https://github.com/sponsors/Fredolx), [Paypal](https://paypal.me/fredolx) or directly by [crypto](#donate-crypto-to-fredolx-the-original-developer)**
+>
+> I've been developing and maintaining this project alone and for entirely for free over the past 2 years. I am in dire need of support to continue developing this project. I've never added annoying donation pop-ups or anything of the sort to make sure you have the fastest and cleanest IPTV experience and I'm committed to keep this project FREE & OPEN-SOURCE. To keep that commitment, I need your support!
+>
+> *Fredolx, author of Fred TV*
 
 ![Image of the app](https://github.com/Fredolx/open-tv/blob/main/screenshots/demo1.png)
 
@@ -89,7 +101,18 @@ docker run --rm -it \
 
 
 ## Feedback
-Feel free to submit any kind of feedback by creating a new issue at the current fred-tv maintainer's git https://github.com/fredolx/open-tv
+
+Please send feedback to the right place, depending on what it is about:
+
+**Fred TV Plus (this fork):** for the custom lists feature, or the updated Fred TV Plus Flatpak (installing, starting, playback in the Flatpak build), use this repository:
+- Bug reports and problems: [Fred TV Plus Issues](https://github.com/oldgranola/Fred-tv-plus/issues)
+- Questions and ideas: [Fred TV Plus Discussions](https://github.com/oldgranola/Fred-tv-plus/discussions)
+
+**Fred TV (the original app):** for everything else, and for anything you also see in the official Fred TV releases, use Fredolx's repository. The original README says:
+
+> Feel free to submit any kind of feedback by creating a new issue at the current fred-tv maintainer's git https://github.com/fredolx/open-tv
+
+Please do not report problems with Fred TV Plus to Fredolx; he does not maintain this fork.
 
 ## Hotkeys
 * F1: Help
@@ -106,6 +129,8 @@ Feel free to submit any kind of feedback by creating a new issue at the current 
 If you have a tv remote or air mouse that has slightly different bindings for general nav (back, up, down, left, right),
 please open an issue and I will add them if it's feasible. Otherwise, you can still use hwdb to make them match Fred TV's bindings.
 
+*Note from the Fred TV Plus fork: the paragraph above is from Fredolx's original README. "I" means Fredolx, and requests for new remote bindings should go to [his repository's issues](https://github.com/Fredolx/open-tv/issues), not to this fork.*
+
 ## Settings explained
 
 **Stream Caching**
@@ -118,7 +143,10 @@ Why disabling:
   - If you have a good internet/provider and want lower latency
   - Can prevent some weird bugs/slowdowns
 
-## Donate Crypto (Thank you!)
+## Donate Crypto to Fredolx (the original developer)
+
+These addresses belong to **Fredolx**, the author of Fred TV, and are copied unchanged from his README. Donations go to him for his work on [Fred TV](https://github.com/Fredolx/open-tv), not to this fork.
+
 BTC:
 ```
 bc1q7v27u4mrxhtqzl97pcp4vl52npss760epsheu3
@@ -151,4 +179,12 @@ BNB:
 
 ## Disclaimer
 
-Fred TV is an independent open-source project created to provide a fast and powerful IPTV experience. The name "Fred TV" is used solely to represent this specific software and its purpose as described in the project documentation. Any other software, applications, or products bearing the same or similar name are unrelated to this project. Any resemblance to other software or applications is purely coincidental and unintended. We do not intend to cause confusion or imply affiliation with any other products or organizations that may share a similar name.
+### Fred TV Plus (this fork)
+
+Fred TV Plus is an unofficial, personal modification of Fred TV, made for my own experimental use and shared as-is, without warranty, under the same GNU General Public License v2 as the original (see [LICENSE](LICENSE)). The name "Fred TV Plus" refers only to this fork. It is not affiliated with, endorsed by, or supported by Fredolx, and it is unrelated to any other software or products with similar names. Like the original, Fred TV Plus is only a player: it does not provide any IPTV channels or content.
+
+### Fred TV (the original, by Fredolx)
+
+*Quoted from the original Fred TV README:*
+
+> Fred TV is an independent open-source project created to provide a fast and powerful IPTV experience. The name "Fred TV" is used solely to represent this specific software and its purpose as described in the project documentation. Any other software, applications, or products bearing the same or similar name are unrelated to this project. Any resemblance to other software or applications is purely coincidental and unintended. We do not intend to cause confusion or imply affiliation with any other products or organizations that may share a similar name.
