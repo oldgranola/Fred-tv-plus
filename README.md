@@ -4,25 +4,10 @@
 Fred TV Plus adds custom channel lists (in addition to Favorites) for my own experimental use. I am not the author of Fred TV and this fork is not affiliated with or endorsed by Fredolx.
 
 - The custom lists feature is only in this fork. It is not in the official Flathub, AUR, Microsoft Store, App Store or Google Play versions.
-- **Everything below this section is copied from the original Fred TV README.** The store links, features, donation requests and crypto addresses all belong to Fredolx and his project, not to me.
+- Fred TV Plus is only offered here, as a Flatpak on this repository's [Releases](https://github.com/oldgranola/Fred-tv-plus/releases) page. I do not publish or support it on any app store. For the official Fred TV on Flathub, AUR, Microsoft Store, App Store or Google Play, see [Fredolx's repository](https://github.com/Fredolx/open-tv).
+- **Everything below this section is copied from the original Fred TV README.** The features, donation requests and crypto addresses all belong to Fredolx and his project, not to me.
 
 Completely rewritten to accommodate new features and to be even speedier, Fred TV has been carefully crafted to deliver the best IPTV experience.
-
-<a href="https://apps.microsoft.com/detail/9PBWX3RKR1QX?launch=true&mode=mini">
-	<img src="https://get.microsoft.com/images/en-us%20dark.svg" width="350"/>
-</a>
-<a href="https://flathub.org/apps/dev.fredol.open-tv">
-  <img src="https://dl.flathub.org/assets/badges/flathub-badge-en.svg" width="300"/>
-</a>
-<a href="https://aur.archlinux.org/packages/open-tv-bin">
-  <img src="https://raw.githubusercontent.com/Fredolx/open-tv/refs/heads/main/readme_imgs/aur-open-tv.svg" width="350" />
-</a>
-<a href="https://apps.apple.com/ca/app/open-tv-open-source-iptv/id6742751800">
-  <img src="https://raw.githubusercontent.com/Fredolx/open-tv/refs/heads/main/readme_imgs/app-store.svg" width=300 />
-</a>
-<a href="https://play.google.com/store/apps/details?id=dev.fredol.open_tv">
-  <img src="https://raw.githubusercontent.com/Fredolx/open-tv/refs/heads/main/readme_imgs/gplay.png">
-</a>
 
 ## Support the original developer, Fredolx
 
