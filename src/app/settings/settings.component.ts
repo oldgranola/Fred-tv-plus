@@ -32,6 +32,7 @@ export class SettingsComponent {
   };
   viewModeEnum = ViewMode;
   sources: Source[] = [];
+  expiries: Record<number, number> = {};
   sortTypes = SORT_TYPES;
   @ViewChild("mpvParams") mpvParams!: ElementRef;
 
@@ -40,7 +41,7 @@ export class SettingsComponent {
     public memory: MemoryService,
     private nav: Router,
     private modal: NgbModal,
-  ) {}
+  ) { }
 
   _getSortTypeText(sortType: SortType) {
     return getSortTypeText(sortType);
@@ -74,6 +75,7 @@ export class SettingsComponent {
   ngOnInit(): void {
     this.getSettings();
     this.getSources();
+    this.getExpiries();
   }
 
   getSettings() {
@@ -99,6 +101,14 @@ export class SettingsComponent {
         this.memory.AddingAdditionalSource = false;
         this.nav.navigateByUrl("setup");
       }
+    });
+  }
+
+  getExpiries() {
+    this.memory.XtreamSourceIds.forEach(sourceId => {
+      invoke("get_expiry", { sourceId })
+        .then(expiry => this.expiries[sourceId] = expiry as number)
+        .catch(e => console.error(e));
     });
   }
 

@@ -4,7 +4,7 @@
 Fred TV Plus adds custom channel lists (in addition to Favorites) for my own experimental use. I am not the author of Fred TV and this fork is not affiliated with or endorsed by Fredolx.
 
 - The custom lists feature is only in this fork. It is not in the official Flathub, AUR, Microsoft Store, App Store or Google Play versions.
-- Fred TV Plus is only offered here, as a Flatpak on this repository's [Releases](https://github.com/oldgranola/Fred-tv-plus/releases) page. I do not publish or support it on any app store. For the official Fred TV on Flathub, AUR, Microsoft Store, App Store or Google Play, see [Fredolx's repository](https://github.com/Fredolx/open-tv).
+- Fred TV Plus is only offered here, as a Flatpak and a `.deb` package (Linux Mint 22 or Ubuntu 24.04 and newer) on this repository's [Releases](https://github.com/oldgranola/Fred-tv-plus/releases) page. I do not publish or support it on any app store. For the official Fred TV on Flathub, AUR, Microsoft Store, App Store or Google Play, see [Fredolx's repository](https://github.com/Fredolx/open-tv).
 - **Everything below this section is copied from the original Fred TV README.** The features, donation requests and crypto addresses all belong to Fredolx and his project, not to me.
 
 Completely rewritten to accommodate new features and to be even speedier, Fred TV has been carefully crafted to deliver the best IPTV experience.

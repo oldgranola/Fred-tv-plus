@@ -31,6 +31,7 @@ import { NodeType, fromMediaType } from "../models/nodeType";
 
 import { ViewMode } from "../models/viewMode";
 import { Playlist } from "../models/playlist";
+import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 
 @Component({
   selector: "app-channel-tile",
@@ -53,7 +54,6 @@ export class ChannelTileComponent implements OnDestroy, AfterViewInit {
   @ViewChild(MatMenuTrigger, { static: true }) matMenuTrigger!: MatMenuTrigger;
   menuTopLeftPosition = { x: 0, y: 0 };
   showImage: boolean = true;
-  starting: boolean = false;
   alreadyExistsInFav = false;
   alreadyHidden = false;
   downloading = false;
@@ -63,6 +63,15 @@ export class ChannelTileComponent implements OnDestroy, AfterViewInit {
   channelPlaylistIds: number[] = [];
   subscriptions: Subscription[] = [];
   fade = false;
+  clicked = false;
+
+  getPlayingKey() {
+    return `${this.channel?.media_type}-${this.channel?.id}`;
+  }
+
+  isPlaying() {
+    return this.memory.Playing.has(this.getPlayingKey());
+  }
 
   ngAfterViewInit(): void {
     this.getExistingDownload();
@@ -80,8 +89,8 @@ export class ChannelTileComponent implements OnDestroy, AfterViewInit {
     this.renderer.setStyle(element, "background", background);
   }
 
-  async click(record = false) {
-    if (this.starting === true) {
+  async click(record = false, safeMode = false) {
+    if (this.isPlaying()) {
       try {
         await invoke("cancel_play", { sourceId: this.channel?.source_id, channelId: this.channel?.id });
       } catch (e) {
@@ -126,10 +135,12 @@ export class ChannelTileComponent implements OnDestroy, AfterViewInit {
       });
       if (!file) return;
     }
-    this.starting = true;
+    const key = this.getPlayingKey();
+    this.clicked = true;
+    this.memory.Playing.add(key);
     this.memory.SetFocus.next(this.id);
     try {
-      await invoke("play", { channel: this.channel, record: record, recordPath: file });
+      await invoke("play", { channel: this.channel, record: record, recordPath: file, safeMode: safeMode });
     } catch (e) {
       this.error.handleError(e);
     }
@@ -137,7 +148,7 @@ export class ChannelTileComponent implements OnDestroy, AfterViewInit {
       console.error(e);
       this.error.handleError(e);
     });
-    this.starting = false;
+    this.memory.Playing.delete(key);
   }
 
   onRightClick(event: MouseEvent) {
@@ -464,6 +475,16 @@ export class ChannelTileComponent implements OnDestroy, AfterViewInit {
         this.clearDownloadGradient();
       }),
     );
+  }
+
+  async copyURL() {
+    try {
+      await writeText(this.channel?.url ?? "");
+      this.error.success("Copied channel URL");
+    }
+    catch (e) {
+      this.error.handleError(e);
+    }
   }
 
   ngOnDestroy() {

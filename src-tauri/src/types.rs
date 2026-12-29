@@ -1,5 +1,6 @@
 use std::{
     collections::HashMap,
+    process::Child,
     sync::{Arc, atomic::AtomicBool},
     thread::JoinHandle,
 };
@@ -66,6 +67,19 @@ pub struct Source {
     pub stream_user_agent: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_updated: Option<i64>,
+}
+
+#[derive(Clone, PartialEq, Debug, Deserialize, Serialize)]
+pub struct XtreamStatus {
+    pub user_info: XtreamStatusUserInfo,
+}
+
+#[derive(Clone, PartialEq, Debug, Deserialize, Serialize)]
+pub struct XtreamStatusUserInfo {
+    #[serde(default)]
+    pub exp_date: serde_json::Value,
+    #[serde(default)]
+    pub allowed_output_formats: serde_json::Value,
 }
 
 #[derive(Clone, PartialEq, Debug, Deserialize, Serialize)]
@@ -181,6 +195,7 @@ pub struct AppState {
     pub notify_stop: Arc<AtomicBool>,
     pub thread_handle: Option<JoinHandle<Result<(), anyhow::Error>>>,
     pub restream_stop_signal: Arc<AtomicBool>,
+    pub restream_child: Option<Child>,
 
     pub play_stop: HashMap<i64, IndexMap<String, CancellationToken>>,
 }
@@ -204,7 +219,7 @@ pub struct ChannelPreserve {
     pub name: String,
     pub favorite: bool,
     pub last_watched: Option<usize>,
-    pub hidden: bool,
+    pub hidden: Option<bool>,
     #[serde(default)]
     pub is_group: bool,
 }

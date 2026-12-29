@@ -1,7 +1,7 @@
 use crate::types::{AppState, Channel, ChannelPreserve};
 use crate::{
     log::log,
-    m3u,
+    m3u, media_type,
     settings::{get_default_record_path, get_settings},
     source_type, sql,
     types::Source,
@@ -18,6 +18,7 @@ use reqwest::{
 };
 use serde::Serialize;
 use std::{
+    collections::HashMap,
     env::{consts::OS, current_exe},
     fs::File,
     path::{Path, PathBuf},
@@ -36,9 +37,19 @@ const MACOS_POTENTIAL_PATHS: [&str; 3] = [
 ];
 
 const DEFAULT_USER_AGENT: &str = "Fred TV";
+const REFRESH_CANCELLED: &str = "The refresh was cancelled. Please remove and re-add the source(s) if the drop in channels is expected.";
 
 static ILLEGAL_CHARS_REGEX: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"[<>:"/\\|?*\x00-\x1F]"#).unwrap());
+static XTREAM_LIVE_REGEX: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(/live)?/[^/]+/[^/]+/\d+$").unwrap());
+
+#[cfg(target_os = "linux")]
+pub const NVIDIA_FIX_WAYLAND_ENV_VAR: &str = "__NV_DISABLE_EXPLICIT_SYNC";
+#[cfg(target_os = "linux")]
+pub const NVIDIA_FIX_X11_ENV_VAR: &str = "WEBKIT_DISABLE_DMABUF_RENDERER";
+#[cfg(target_os = "linux")]
+pub const WAYLAND_ENV_VAR: &str = "WAYLAND_DISPLAY";
 
 pub async fn refresh_source(source: Source) -> Result<()> {
     let id = source.id;
@@ -57,8 +68,38 @@ pub async fn refresh_source(source: Source) -> Result<()> {
 
 pub async fn refresh_all() -> Result<()> {
     let sources = sql::get_sources()?;
+    let mut errors: Vec<String> = Vec::new();
     for source in sources {
-        refresh_source(source).await?;
+        let name = source.name.clone();
+        if let Err(e) = refresh_source(source).await {
+            let error = format!("{:?}", e.context(format!("Failed to refresh {name}")));
+            log(error.clone());
+            errors.push(error);
+        }
+    }
+    if !errors.is_empty() {
+        bail!(errors.join("\n\n"));
+    }
+    Ok(())
+}
+
+pub fn check_missing_sections(
+    before: &HashMap<u8, usize>,
+    after: &HashMap<u8, usize>,
+) -> Result<()> {
+    for (media_type, name) in media_type::SECTIONS {
+        if before.contains_key(&media_type) && !after.contains_key(&media_type) {
+            bail!("The provider did not return any {name}. {REFRESH_CANCELLED}");
+        }
+    }
+    Ok(())
+}
+
+pub fn check_channel_drop(before: &HashMap<u8, usize>, after: &HashMap<u8, usize>) -> Result<()> {
+    let before: usize = before.values().sum();
+    let after: usize = after.values().sum();
+    if after * 4 < before {
+        bail!("The provider only returned {after} channels out of {before}. {REFRESH_CANCELLED}");
     }
     Ok(())
 }
@@ -98,10 +139,8 @@ pub async fn download(
         if let Some(referrer) = headers.referrer.as_ref() {
             headers_map.insert("Referer", HeaderValue::from_str(referrer)?);
         }
-        if let Some(ignore_ssl) = headers.ignore_ssl {
-            if ignore_ssl {
-                client = client.danger_accept_invalid_certs(true);
-            }
+        if headers.ignore_ssl == Some(true) {
+            client = client.danger_accept_invalid_certs(true);
         }
     }
     let user_agent = headers
@@ -114,7 +153,7 @@ pub async fn download(
         .build()?;
     let url = channel.url.clone().context("no url provided")?;
     let name = channel.name.clone();
-    let mut response = client.get(&url).send().await?;
+    let mut response = client.get(&url).send().await.map_err(|e| e.without_url())?;
     let total_size = response.content_length().unwrap_or(0);
     let mut downloaded = 0;
     let path = match path {
@@ -231,9 +270,10 @@ fn get_filename(channel_name: String, url: String) -> Result<String> {
 }
 
 fn get_extension(url: String) -> String {
-    url.rsplit(".")
+    let path = url.split('?').next().unwrap_or_default();
+    path.rsplit('.')
         .next()
-        .filter(|ext| !ext.starts_with("php?"))
+        .filter(|ext| !ext.contains('/') && *ext != "php")
         .unwrap_or("mp4")
         .to_string()
 }
@@ -314,10 +354,33 @@ pub fn is_container() -> bool {
     std::env::var("container").is_ok()
 }
 
+pub fn is_ts_stream(url: &str, source_url: Option<&str>) -> bool {
+    let Ok(url) = url::Url::parse(url) else {
+        return false;
+    };
+    let path = url.path().to_lowercase();
+    let query = url.query().unwrap_or_default().to_lowercase();
+    let source_url = source_url.unwrap_or_default();
+    if path.ends_with(".m3u8")
+        || query.contains("m3u8")
+        || query.contains("output=hls")
+        || query.contains("output_format=hls")
+        || source_url.contains("output=m3u8")
+        || source_url.contains("output=hls")
+    {
+        return false;
+    }
+    path.ends_with(".ts")
+        || XTREAM_LIVE_REGEX.is_match(&path)
+        || source_url.contains("output=ts")
+        || source_url.contains("output=mpegts")
+}
+
 pub fn create_nuke_request() -> Result<()> {
     let path = get_nuke_path()?;
+    std::fs::create_dir_all(path.parent().context("no parent dir")?)?;
     File::create(path)?;
-    std::process::exit(0);
+    Ok(())
 }
 
 fn get_nuke_path() -> Result<PathBuf> {
@@ -353,7 +416,54 @@ pub fn get_user_agent_from_source(source: &Source) -> Result<String> {
 
 #[cfg(test)]
 mod test_utils {
-    use super::sanitize;
+    use std::collections::HashMap;
+
+    use super::{
+        check_channel_drop, check_missing_sections, get_extension, is_ts_stream, sanitize,
+    };
+    use crate::media_type::{LIVESTREAM, MOVIE};
+
+    #[test]
+    fn test_partial_refresh() {
+        let full = HashMap::from([(LIVESTREAM, 50), (MOVIE, 50)]);
+        let live_only = HashMap::from([(LIVESTREAM, 50)]);
+        let tiny = HashMap::from([(LIVESTREAM, 12), (MOVIE, 12)]);
+        assert!(check_missing_sections(&live_only, &full).is_ok());
+        assert!(check_missing_sections(&full, &live_only).is_err());
+        assert!(check_channel_drop(&full, &live_only).is_ok());
+        assert!(check_channel_drop(&full, &tiny).is_err());
+    }
+
+    #[test]
+    fn test_get_extension() {
+        for (url, expected) in [
+            ("http://a.b/movie/u/p/1.mkv", "mkv"),
+            ("http://a.b/1.mkv?token=a.b", "mkv"),
+            ("http://a.b/movie/u/p/1", "mp4"),
+            ("http://a.b/movie.php?id=1", "mp4"),
+        ] {
+            assert_eq!(get_extension(url.to_string()), expected);
+        }
+    }
+
+    #[test]
+    fn test_is_ts_stream() {
+        let ts = Some("http://a.b/get.php?username=u&password=p&output=ts");
+        let hls = Some("http://a.b/get.php?username=u&password=p&output=m3u8");
+        assert!(is_ts_stream("http://a.b/live/u/p/1.ts", None));
+        assert!(is_ts_stream("http://a.b:80/u/p/1", None));
+        assert!(is_ts_stream("http://a.b/live/u/p/1", None));
+        assert!(is_ts_stream("http://a.b/play/token", ts));
+        assert!(is_ts_stream("http://a.b/play/1.mp4?a=b", ts));
+        assert!(!is_ts_stream("http://a.b/play/token", hls));
+        assert!(!is_ts_stream("http://a.b/live/u/p/1", hls));
+        assert!(!is_ts_stream("http://a.b/play/token", None));
+        assert!(!is_ts_stream("http://a.b/u/p/1.m3u8", ts));
+        assert!(!is_ts_stream("http://a.b/u/p/1?output_format=hls", None));
+        assert!(!is_ts_stream("http://a.b/u/p/1?output=hls", None));
+        assert!(is_ts_stream("http://a.b/u/p/1?token=hls1", None));
+        assert!(!is_ts_stream("http://a.b/u/p/1?output_format=m3u8", ts));
+    }
 
     #[test]
     fn test_sanitize() {

@@ -11,6 +11,7 @@ use anyhow::{Context, Result};
 use tauri::{AppHandle, Emitter, State};
 use tokio::{
     fs,
+    net::TcpListener,
     sync::{
         Mutex,
         oneshot::{self, Sender},
@@ -18,47 +19,74 @@ use tokio::{
 };
 
 use crate::{
-    mpv,
+    media_type, mpv,
     settings::get_settings,
     sql,
     types::{AppState, Channel, CustomChannel, NetworkInfo},
-    utils::{get_bin, serialize_to_file},
+    utils::{get_bin, is_ts_stream, serialize_to_file},
 };
 
 const WAN_IP_API: &str = "https://api.ipify.org";
 const FFMPEG_BIN_NAME: &str = "ffmpeg";
+const RECONNECT_ARGS: [&str; 6] = [
+    "-reconnect_on_network_error",
+    "1",
+    "-reconnect_on_http_error",
+    "429,5xx",
+    "-reconnect_delay_max",
+    "7",
+];
+const RECONNECT_TS_ARGS: [&str; 6] = [
+    "-reconnect",
+    "1",
+    "-reconnect_streamed",
+    "1",
+    "-reconnect_at_eof",
+    "1",
+];
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
 fn start_ffmpeg_listening(channel: Channel, restream_dir: PathBuf) -> Result<Child> {
-    let headers = sql::get_channel_headers_by_id(channel.id.context("no channel id")?)?;
+    let headers =
+        sql::get_channel_headers_by_id(channel.id.context("no channel id")?)?.unwrap_or_default();
+    let source = channel
+        .source_id
+        .and_then(|id| sql::get_source_from_id(id).ok());
     let playlist_dir = get_playlist_dir(restream_dir);
+    let url = channel.url.context("no channel url")?;
     let mut command = Command::new(get_bin(FFMPEG_BIN_NAME));
-    if let Some(headers) = headers {
-        if let Some(referrer) = headers.referrer {
-            command.arg("-headers");
-            command.arg(format!("Referer: {referrer}"));
-        }
-        if let Some(user_agent) = headers.user_agent {
-            command.arg("-headers");
-            command.arg(format!("User-Agent: {user_agent}"));
-        }
-        if let Some(origin) = headers.http_origin {
-            command.arg("-headers");
-            command.arg(format!("Origin: {origin}"));
-        }
-        if let Some(ignore_ssl) = headers.ignore_ssl {
-            if ignore_ssl {
-                command.arg("-tls_verify");
-                command.arg("0");
-            }
-        }
-    }
     #[cfg(target_os = "windows")]
     command.creation_flags(CREATE_NO_WINDOW);
+    if url.starts_with("http") {
+        let mut http_headers = String::new();
+        if let Some(referrer) = headers.referrer {
+            http_headers += &format!("Referer: {referrer}\r\n");
+        }
+        if let Some(user_agent) = headers
+            .user_agent
+            .or_else(|| source.as_ref().and_then(|s| s.stream_user_agent.clone()))
+        {
+            http_headers += &format!("User-Agent: {user_agent}\r\n");
+        }
+        if let Some(origin) = headers.http_origin {
+            http_headers += &format!("Origin: {origin}\r\n");
+        }
+        if !http_headers.is_empty() {
+            command.args(["-headers", &http_headers]);
+        }
+        if url.starts_with("https") && headers.ignore_ssl == Some(true) {
+            command.args(["-tls_verify", "0"]);
+        }
+        command.args(RECONNECT_ARGS);
+        let source_url = source.as_ref().and_then(|s| s.url.as_deref());
+        if channel.media_type == media_type::LIVESTREAM && is_ts_stream(&url, source_url) {
+            command.args(RECONNECT_TS_ARGS);
+        }
+    }
     let child = command
         .arg("-i")
-        .arg(channel.url.context("no channel url")?)
+        .arg(url)
         .arg("-c")
         .arg("copy")
         .arg("-f")
@@ -69,14 +97,6 @@ fn start_ffmpeg_listening(channel: Channel, restream_dir: PathBuf) -> Result<Chi
         .arg("6")
         .arg("-hls_flags")
         .arg("delete_segments")
-        .arg("-reconnect")
-        .arg("1")
-        .arg("-reconnect_at_eof")
-        .arg("1")
-        .arg("-reconnect_streamed")
-        .arg("1")
-        .arg("-reconnect_on_network_error")
-        .arg("1")
         .arg(playlist_dir)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -84,18 +104,17 @@ fn start_ffmpeg_listening(channel: Channel, restream_dir: PathBuf) -> Result<Chi
     Ok(child)
 }
 
-async fn start_web_server(
+fn start_web_server(
     restream_dir: PathBuf,
-    port: u16,
-) -> Result<(Sender<bool>, tokio::task::JoinHandle<()>)> {
+    listener: TcpListener,
+) -> (Sender<bool>, tokio::task::JoinHandle<()>) {
     let file_server = warp::fs::dir(restream_dir);
     let (tx, rx) = oneshot::channel::<bool>();
-    let (_, server) =
-        warp::serve(file_server).bind_with_graceful_shutdown(([0, 0, 0, 0], port), async {
-            rx.await.ok();
-        });
-    let handle = tokio::spawn(server);
-    return Ok((tx, handle));
+    let server = warp::serve(file_server).incoming(listener).graceful(async {
+        rx.await.ok();
+    });
+    let handle = tokio::spawn(server.run());
+    (tx, handle)
 }
 
 pub async fn start_restream(
@@ -108,23 +127,37 @@ pub async fn start_restream(
     stop.store(false, std::sync::atomic::Ordering::Relaxed);
     let restream_dir = get_restream_folder()?;
     delete_old_segments(&restream_dir).await?;
-    let mut ffmpeg_child = start_ffmpeg_listening(channel, restream_dir.clone())?;
-    let (web_server_tx, web_server_handle) = start_web_server(restream_dir, port).await?;
+    let listener = TcpListener::bind(("0.0.0.0", port))
+        .await
+        .with_context(|| format!("Failed to open re-stream port {port}"))?;
+    let ffmpeg_child = start_ffmpeg_listening(channel, restream_dir.clone())?;
+    state.lock().await.restream_child = Some(ffmpeg_child);
+    let (web_server_tx, web_server_handle) = start_web_server(restream_dir, listener);
     let _ = app.emit("restream_started", true);
     while !stop.load(std::sync::atomic::Ordering::Relaxed)
-        && ffmpeg_child
-            .try_wait()
-            .map(|option| option.is_none())
-            .unwrap_or(true)
+        && is_ffmpeg_running(&state).await
         && !web_server_handle.is_finished()
     {
         tokio::time::sleep(Duration::from_millis(500)).await
     }
-    let _ = ffmpeg_child.kill();
+    kill_ffmpeg(&mut *state.lock().await);
     let _ = web_server_tx.send(true);
-    let _ = ffmpeg_child.wait();
     let _ = web_server_handle.await;
     Ok(())
+}
+
+async fn is_ffmpeg_running(state: &State<'_, Mutex<AppState>>) -> bool {
+    match state.lock().await.restream_child.as_mut() {
+        Some(child) => matches!(child.try_wait(), Ok(None)),
+        None => false,
+    }
+}
+
+pub fn kill_ffmpeg(state: &mut AppState) {
+    if let Some(mut child) = state.restream_child.take() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
 }
 
 pub async fn stop_restream(state: State<'_, Mutex<AppState>>) -> Result<()> {
@@ -176,7 +209,7 @@ pub async fn watch_self(port: u16, state: State<'_, Mutex<AppState>>) -> Result<
         episode_num: None,
         hidden: Some(false),
     };
-    mpv::play(channel, false, None, state).await
+    mpv::play(channel, false, None, false, state).await
 }
 
 pub fn share_restream(address: String, channel: Channel, path: String) -> Result<()> {

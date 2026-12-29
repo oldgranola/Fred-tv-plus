@@ -7,10 +7,11 @@ use crate::types::ChannelPreserve;
 use crate::types::EPG;
 use crate::types::Season;
 use crate::types::Source;
+use crate::types::XtreamStatus;
 use crate::utils::get_local_time;
 use crate::utils::get_user_agent_from_source;
-use anyhow::anyhow;
-use anyhow::{Context, Result};
+use crate::utils::{check_channel_drop, check_missing_sections};
+use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
 use chrono::DateTime;
@@ -21,8 +22,9 @@ use rusqlite::Transaction;
 use serde::Deserialize;
 use serde::Serialize;
 use std::collections::HashMap;
-use std::str::FromStr;
+use std::time::Duration;
 use tokio::join;
+use tokio::time::timeout;
 use url::Url;
 
 const GET_LIVE_STREAMS: &str = "get_live_streams";
@@ -33,8 +35,10 @@ const GET_SERIES_CATEGORIES: &str = "get_series_categories";
 const GET_LIVE_STREAM_CATEGORIES: &str = "get_live_categories";
 const GET_VOD_CATEGORIES: &str = "get_vod_categories";
 const GET_EPG: &str = "get_simple_data_table";
-const LIVE_STREAM_EXTENSION: &str = "ts";
+const DEFAULT_EXTENSION: &str = "ts";
+const HLS_STREAM_EXTENSION: &str = "m3u8";
 const NO_SEASON_NUMBER: i64 = -9999;
+const STATUS_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 struct XtreamStream {
@@ -102,20 +106,19 @@ struct XtreamEPGItem {
     title: String,
     description: String,
     start_timestamp: serde_json::Value,
+    #[serde(default)]
     stop_timestamp: serde_json::Value,
     now_playing: u8,
     has_archive: u8,
     start: String,
-    end: String,
+    #[serde(default)]
+    end: serde_json::Value,
 }
 
 fn build_xtream_url(source: &mut Source) -> Result<Url> {
     let mut url = Url::parse(&source.url.clone().context("Missing URL")?)?;
-    source.url_origin = Some(
-        Url::from_str(&source.url.clone().unwrap())?
-            .origin()
-            .ascii_serialization(),
-    );
+    let (base, _) = url.as_str().rsplit_once('/').context("Invalid URL")?;
+    source.url_origin = Some(base.to_string());
     url.query_pairs_mut()
         .append_pair(
             "username",
@@ -131,6 +134,18 @@ fn build_xtream_url(source: &mut Source) -> Result<Url> {
 pub async fn get_xtream(mut source: Source, wipe: bool) -> Result<()> {
     let url = build_xtream_url(&mut source)?;
     let user_agent = get_user_agent_from_source(&source)?;
+    let live_extension = timeout(
+        STATUS_TIMEOUT,
+        fetch_json::<XtreamStatus>(url.clone(), &user_agent),
+    )
+    .await
+    .context("Timed out while getting allowed formats")
+    .flatten()
+    .map(|status| get_live_extension(status.user_info.allowed_output_formats))
+    .unwrap_or_else(|e| {
+        log::log(format!("{:?}", e));
+        DEFAULT_EXTENSION.to_string()
+    });
     let (live, live_cats, vods, vods_cats, series, series_cats) = join!(
         get_xtream_http_data::<Vec<XtreamStream>>(url.clone(), GET_LIVE_STREAMS, &user_agent),
         get_xtream_http_data::<Vec<XtreamCategory>>(
@@ -150,43 +165,85 @@ pub async fn get_xtream(mut source: Source, wipe: bool) -> Result<()> {
     let mut sql = sql::get_conn()?;
     let tx = sql.transaction()?;
     let mut channel_preserve: Vec<ChannelPreserve> = Vec::new();
+    let mut playlist_preserve: Vec<sql::PlaylistPreserve> = Vec::new();
+    let mut counts_before: HashMap<u8, usize> = HashMap::new();
     if wipe {
+        counts_before = sql::count_channels_by_media_type(&tx, source.id.context("no source id")?)?;
         channel_preserve =
             sql::get_preserve(&tx, source.id.context("no source id")?).unwrap_or_default();
+        playlist_preserve =
+            sql::get_playlist_preserve(&tx, source.id.context("no source id")?)?;
         sql::wipe(&tx, source.id.context("Source should have id")?)?;
     } else {
         source.id = Some(sql::create_or_find_source_by_name(&tx, &source)?);
     }
-    let mut fail_count = 0;
-    live.and_then(|live| process_xtream(&tx, live, live_cats?, &source, media_type::LIVESTREAM))
-        .unwrap_or_else(|e| {
-            log::log(format!("{:?}", e.context("Failed to process live")));
-            fail_count += 1;
-        });
-    vods.and_then(|vods: Vec<XtreamStream>| {
-        process_xtream(&tx, vods, vods_cats?, &source, media_type::MOVIE)
+    let mut errors = Vec::new();
+    live.and_then(|live: Vec<XtreamStream>| {
+        process_xtream(
+            &tx,
+            live,
+            live_cats?,
+            &source,
+            media_type::LIVESTREAM,
+            &live_extension,
+        )
     })
     .unwrap_or_else(|e| {
-        log::log(format!("{:?}", e.context("Failed to process vods")));
-        fail_count += 1;
+        let e = e.context("Failed to process live");
+        log::log(format!("{:?}", e));
+        errors.push(e);
+    });
+    vods.and_then(|vods: Vec<XtreamStream>| {
+        process_xtream(
+            &tx,
+            vods,
+            vods_cats?,
+            &source,
+            media_type::MOVIE,
+            DEFAULT_EXTENSION,
+        )
+    })
+    .unwrap_or_else(|e| {
+        let e = e.context("Failed to process vods");
+        log::log(format!("{:?}", e));
+        errors.push(e);
     });
     series
         .and_then(|series: Vec<XtreamStream>| {
-            process_xtream(&tx, series, series_cats?, &source, media_type::SERIE)
+            process_xtream(
+                &tx,
+                series,
+                series_cats?,
+                &source,
+                media_type::SERIE,
+                DEFAULT_EXTENSION,
+            )
         })
         .unwrap_or_else(|e| {
-            log::log(format!("{:?}", e.context("Failed to process series")));
-            fail_count += 1;
+            let e = e.context("Failed to process series");
+            log::log(format!("{:?}", e));
+            errors.push(e);
         });
-    if fail_count > 2 {
+    let errors: Vec<String> = errors.iter().map(|e| format!("{:?}", e)).collect();
+    if errors.len() > 2 {
         match tx.rollback() {
             Ok(_) => {}
             Err(e) => log::log(format!("Failed to rollback tx: {:?}", e)),
         }
-        return Err(anyhow::anyhow!("Too many Xtream requests failed"));
+        bail!("Too many Xtream requests failed\n\n{}", errors.join("\n\n"));
     }
     if wipe {
+        let counts_after =
+            sql::count_channels_by_media_type(&tx, source.id.context("no source id")?)?;
+        check_missing_sections(&counts_before, &counts_after)
+            .and_then(|_| check_channel_drop(&counts_before, &counts_after))
+            .map_err(|e| anyhow!("{e}\n\n{}", errors.join("\n\n")))?;
         sql::restore_preserve(&tx, source.id.context("no source id")?, channel_preserve)?;
+        sql::restore_playlist_preserve(
+            &tx,
+            source.id.context("no source id")?,
+            playlist_preserve,
+        )?;
     }
     sql::analyze(&tx)?;
     tx.commit()?;
@@ -197,9 +254,22 @@ async fn get_xtream_http_data<T>(mut url: Url, action: &str, user_agent: &String
 where
     T: serde::de::DeserializeOwned,
 {
-    let client = Client::builder().user_agent(user_agent).build()?;
     url.query_pairs_mut().append_pair("action", action);
-    let data = client.get(url).send().await?.json::<T>().await?;
+    fetch_json(url, user_agent).await
+}
+
+async fn fetch_json<T>(url: Url, user_agent: &String) -> Result<T>
+where
+    T: serde::de::DeserializeOwned,
+{
+    let client = Client::builder()
+        .user_agent(user_agent)
+        .build()?;
+    let response = client.get(url).send().await.map_err(|e| e.without_url())?;
+    if !response.status().is_success() {
+        bail!("Xtream request failed, status: {}", response.status());
+    }
+    let data = response.json::<T>().await.map_err(|e| e.without_url())?;
     Ok(data)
 }
 
@@ -209,6 +279,7 @@ fn process_xtream(
     cats: Vec<XtreamCategory>,
     source: &Source,
     stream_type: u8,
+    default_extension: &str,
 ) -> Result<()> {
     let cats: HashMap<String, String> = cats
         .into_iter()
@@ -220,19 +291,20 @@ fn process_xtream(
     let mut groups: HashMap<String, i64> = HashMap::new();
     for live in streams {
         let category_name = get_cat_name(&cats, get_serde_json_string(&live.category_id));
-        convert_xtream_live_to_channel(live, &source, stream_type.clone(), category_name)
-            .and_then(|mut channel| {
-                sql::set_channel_group_id(
-                    &mut groups,
-                    &mut channel,
-                    &tx,
-                    source.id.as_ref().unwrap(),
-                )
+        convert_xtream_live_to_channel(
+            live,
+            &source,
+            stream_type.clone(),
+            category_name,
+            default_extension,
+        )
+        .and_then(|mut channel| {
+            sql::set_channel_group_id(&mut groups, &mut channel, &tx, source.id.as_ref().unwrap())
                 .unwrap_or_else(|e| log::log(format!("{:?}", e)));
-                sql::insert_channel(&tx, channel)?;
-                Ok(())
-            })
-            .unwrap_or_else(|e| log::log(format!("{:?}", e)));
+            sql::insert_channel(&tx, channel)?;
+            Ok(())
+        })
+        .unwrap_or_else(|e| log::log(format!("{:?}", e)));
     }
     Ok(())
 }
@@ -249,6 +321,7 @@ fn convert_xtream_live_to_channel(
     source: &Source,
     stream_type: u8,
     category_name: Option<String>,
+    default_extension: &str,
 ) -> Result<Channel> {
     let stream_id = get_serde_json_u64(&stream.stream_id);
     Ok(Channel {
@@ -268,7 +341,10 @@ fn convert_xtream_live_to_channel(
                 stream_id.context("missing stream id")?.to_string(),
                 source,
                 stream_type,
-                stream.container_extension,
+                stream
+                    .container_extension
+                    .as_deref()
+                    .unwrap_or(default_extension),
             )?)
         },
         stream_id,
@@ -282,12 +358,20 @@ fn convert_xtream_live_to_channel(
     })
 }
 
-fn get_url(
-    stream_id: String,
-    source: &Source,
-    stream_type: u8,
-    extension: Option<String>,
-) -> Result<String> {
+fn get_live_extension(formats: serde_json::Value) -> String {
+    let formats: Vec<String> = serde_json::from_value(formats).unwrap_or_default();
+    for extension in [DEFAULT_EXTENSION, HLS_STREAM_EXTENSION] {
+        if formats.iter().any(|f| f == extension) {
+            return extension.to_string();
+        }
+    }
+    formats
+        .into_iter()
+        .next()
+        .unwrap_or(DEFAULT_EXTENSION.to_string())
+}
+
+fn get_url(stream_id: String, source: &Source, stream_type: u8, extension: &str) -> Result<String> {
     Ok(format!(
         "{}/{}/{}/{}/{}.{}",
         source.url_origin.clone().unwrap(),
@@ -295,7 +379,7 @@ fn get_url(
         source.username.clone().unwrap(),
         source.password.clone().unwrap(),
         stream_id,
-        extension.unwrap_or(LIVE_STREAM_EXTENSION.to_string())
+        extension
     ))
 }
 
@@ -493,7 +577,7 @@ fn episode_to_channel(
             get_serde_json_string(&episode.id).context("no id")?,
             &source,
             media_type::SERIE,
-            Some(episode.container_extension),
+            &episode.container_extension,
         )?),
         series_id: Some(series_id),
         episode_num: get_serde_json_i64(&episode.episode_num),
@@ -536,6 +620,9 @@ fn is_valid_epg(epg: &EPG, now: &DateTime<Local>) -> Result<bool> {
 fn xtream_epg_to_epg(epg: XtreamEPGItem, url: &Url, stream_id: &str) -> Result<EPG> {
     let start_timestamp =
         get_serde_json_i64(&epg.start_timestamp).context("no valid start timestamp")?;
+    let end_timestamp = get_serde_json_i64(&epg.stop_timestamp)
+        .or_else(|| get_timestamp_from_end(&epg, start_timestamp))
+        .context("no valid end timestamp")?;
     Ok(EPG {
         epg_id: get_serde_json_string(&epg.id).context("no epg id")?,
         title: String::from_utf8(BASE64_STANDARD.decode(&epg.title)?)?,
@@ -543,17 +630,15 @@ fn xtream_epg_to_epg(epg: XtreamEPGItem, url: &Url, stream_id: &str) -> Result<E
         start_time: get_local_time(start_timestamp)?
             .format("%B %d, %H:%M")
             .to_string(),
-        end_time: get_local_time(
-            get_serde_json_i64(&epg.stop_timestamp).context("no valid end timestamp")?,
-        )?
-        .format("%B %d, %H:%M")
-        .to_string(),
+        end_time: get_local_time(end_timestamp)?
+            .format("%B %d, %H:%M")
+            .to_string(),
         start_timestamp,
         timeshift_url: if epg.has_archive == 1 {
             Some(get_timeshift_url(
                 url.clone(),
                 epg.start,
-                epg.end,
+                (end_timestamp - start_timestamp) / 60,
                 stream_id,
             )?)
         } else {
@@ -562,6 +647,12 @@ fn xtream_epg_to_epg(epg: XtreamEPGItem, url: &Url, stream_id: &str) -> Result<E
         has_archive: epg.has_archive == 1,
         now_playing: epg.now_playing == 1,
     })
+}
+
+fn get_timestamp_from_end(epg: &XtreamEPGItem, start_timestamp: i64) -> Option<i64> {
+    let start = NaiveDateTime::parse_from_str(&epg.start, "%Y-%m-%d %H:%M:%S").ok()?;
+    let end = NaiveDateTime::parse_from_str(epg.end.as_str()?, "%Y-%m-%d %H:%M:%S").ok()?;
+    Some(start_timestamp + (end - start).num_seconds())
 }
 
 fn get_timeshift_url_base(source: &Source) -> Result<Url> {
@@ -575,16 +666,42 @@ fn get_timeshift_url_base(source: &Source) -> Result<Url> {
     Ok(url)
 }
 
-fn get_timeshift_url(mut url: Url, start: String, end: String, stream_id: &str) -> Result<String> {
+fn get_timeshift_url(
+    mut url: Url,
+    start: String,
+    duration: i64,
+    stream_id: &str,
+) -> Result<String> {
     let start = NaiveDateTime::parse_from_str(&start, "%Y-%m-%d %H:%M:%S")?;
-    let duration = NaiveDateTime::parse_from_str(&end, "%Y-%m-%d %H:%M:%S")?
-        .signed_duration_since(start)
-        .num_minutes()
-        .to_string();
     let start = start.format("%Y-%m-%d:%H-%M").to_string();
     url.query_pairs_mut()
         .append_pair("stream", stream_id)
         .append_pair("start", &start)
-        .append_pair("duration", &duration);
+        .append_pair("duration", &duration.to_string());
     Ok(url.to_string())
+}
+
+pub async fn get_expiry(source_id: i64) -> Result<Option<i64>> {
+    let mut source = sql::get_source_from_id(source_id)?;
+    let url = build_xtream_url(&mut source)?;
+    let user_agent = get_user_agent_from_source(&source)?;
+    let status = timeout(STATUS_TIMEOUT, fetch_json::<XtreamStatus>(url, &user_agent))
+        .await
+        .context("Timed out while getting expiry")??;
+    Ok(get_serde_json_i64(&status.user_info.exp_date))
+}
+
+#[cfg(test)]
+mod test_xtream {
+    use super::get_live_extension;
+    use serde_json::json;
+
+    #[test]
+    fn test_get_live_extension() {
+        assert_eq!(get_live_extension(json!(["m3u8", "ts", "rtmp"])), "ts");
+        assert_eq!(get_live_extension(json!(["rtmp", "m3u8"])), "m3u8");
+        assert_eq!(get_live_extension(json!(["mp4"])), "mp4");
+        assert_eq!(get_live_extension(json!([])), "ts");
+        assert_eq!(get_live_extension(json!(null)), "ts");
+    }
 }

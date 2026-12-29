@@ -1,5 +1,6 @@
-<div id="tile-{{ id }}" placement="top" tabindex="0" (keyup.enter)="click()" [ngClass]="{ 
-    playing: starting, 
+<div id="tile-{{ id }}" placement="top" tabindex="0" (keyup.enter)="click()" [ngClass]="{
+    playing: isPlaying(),
+    pulse: clicked,
     faded: fade
 }" [ngbTooltip]="channel?.name" triggers="hover" (click)="click()" class="channel d-inline-flex p-2 align-items-center"
   (contextmenu)="onRightClick($event)">
@@ -44,19 +45,24 @@
         *ngIf="alreadyHidden">Unhide</ng-container>
       <ng-container *ngIf="!alreadyHidden">Hide</ng-container>
     </button>
+    <button [hidden]="!showEPG()" mat-menu-item (click)="showEPGModal()">EPG</button>
+    <button mat-menu-item
+      [hidden]="channel?.media_type == mediaTypeEnum.group || channel?.media_type == mediaTypeEnum.season || channel?.media_type == mediaTypeEnum.serie"
+      (click)="copyURL()">Copy URL</button>
+    <mat-divider [hidden]="!isLivestream() && !isMovie()"></mat-divider>
+    <button [hidden]="!isLivestream()" mat-menu-item (click)="click(false, true)">Play (safe mode)</button>
     <button [hidden]="!isLivestream()" mat-menu-item (click)="record()">Record</button>
+    <button [hidden]="!isLivestream()" mat-menu-item (click)="openRestreamModal()">
+      Re-stream
+    </button>
     <button [hidden]="!isMovie() || downloading" mat-menu-item (click)="downloadVod()">
       Download
     </button>
     <button [hidden]="!isMovie() || !downloading" mat-menu-item (click)="cancelDownload()">
       Cancel download
     </button>
-    <button [hidden]="!showEPG()" mat-menu-item (click)="showEPGModal()">EPG</button>
     <button [hidden]="!isCustom()" mat-menu-item (click)="edit()">Edit</button>
     <button [hidden]="!isCustom()" mat-menu-item (click)="share()">Share</button>
-    <button [hidden]="!isLivestream()" mat-menu-item (click)="openRestreamModal()">
-      Re-stream
-    </button>
     <button [hidden]="!isCustom()" mat-menu-item (click)="delete()">Delete</button>
     <!-- Playlists submenu -->
     <button

@@ -1,6 +1,6 @@
 {
   "productName": "Fred TV Plus",
-  "version": "1.9.3",
+  "version": "1.9.4",
   "identifier": "io.github.oldgranola.open-tv",
   "build": {
     "frontendDist": "../dist/open-tv/browser",
@@ -11,7 +11,7 @@
   "app": {
     "windows": [
       {
-        "title": "Fred TV Plus (v1.9.3)",
+        "title": "Fred TV Plus (v1.9.4)",
         "width": 800,
         "height": 600,
         "resizable": true,
@@ -26,6 +26,7 @@
   "bundle": {
     "active": true,
     "targets": "all",
+    "category": "Video",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
@@ -56,6 +57,12 @@
           "ffmpeg",
           "yt-dlp"
         ],
+        "conflicts": [
+          "open-tv"
+        ],
+        "replaces": [
+          "open-tv"
+        ],
         "desktopTemplate": "linux/custom.desktop"
       },
       "rpm": {
@@ -63,6 +70,9 @@
           "mpv",
           "ffmpeg",
           "yt-dlp"
+        ],
+        "obsoletes": [
+          "open-tv"
         ],
         "desktopTemplate": "linux/custom.desktop"
       }

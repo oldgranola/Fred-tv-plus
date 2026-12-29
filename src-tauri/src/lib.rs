@@ -121,6 +121,7 @@ pub fn run() {
             remove_from_playlist,
             get_channel_playlist_ids,
             playlist_name_exists,
+            get_expiry
         ])
         .setup(|app| {
             app.manage(Mutex::new(AppState {
@@ -146,13 +147,17 @@ pub fn run() {
         })
         .build(tauri::generate_context!())
         .expect("error while running tauri application")
-        .run(|_app, event| match event {
+        .run(|app, event| match event {
+            tauri::RunEvent::Exit => {
+                let state = app.state::<Mutex<AppState>>();
+                restream::kill_ffmpeg(&mut *state.blocking_lock());
+            }
             #[cfg(target_os = "macos")]
             tauri::RunEvent::Reopen { .. } => {
                 if !*ENABLE_TRAY_ICON {
                     return;
                 }
-                let window = _app.get_webview_window("main").expect("no main window");
+                let window = app.get_webview_window("main").expect("no main window");
                 let _ = window.show();
                 let _ = window.set_focus();
             }
@@ -222,9 +227,10 @@ async fn play(
     channel: Channel,
     record: bool,
     record_path: Option<String>,
+    safe_mode: bool,
     state: State<'_, Mutex<AppState>>,
 ) -> Result<(), String> {
-    mpv::play(channel, record, record_path, state)
+    mpv::play(channel, record, record_path, safe_mode, state)
         .await
         .map_err(map_err_frontend)
 }
@@ -326,8 +332,10 @@ fn toggle_source(value: bool, source_id: i64) -> Result<(), String> {
 }
 
 #[tauri::command(async)]
-fn delete_database() -> Result<(), String> {
-    utils::create_nuke_request().map_err(map_err_frontend)
+fn delete_database(app: AppHandle) -> Result<(), String> {
+    utils::create_nuke_request().map_err(map_err_frontend)?;
+    app.exit(0);
+    Ok(())
 }
 
 #[tauri::command(async)]
@@ -610,4 +618,11 @@ fn get_channel_playlist_ids(channel_id: i64) -> Result<Vec<i64>, String> {
 #[tauri::command(async)]
 fn playlist_name_exists(name: String) -> Result<bool, String> {
     sql::playlist_name_exists(&name).map_err(map_err_frontend)
+}
+
+#[tauri::command]
+async fn get_expiry(source_id: i64) -> Result<Option<i64>, String> {
+    xtream::get_expiry(source_id)
+        .await
+        .map_err(map_err_frontend)
 }

@@ -16,7 +16,7 @@ use crate::{
     log, media_type, source_type,
     sql::{self, set_channel_group_id},
     types::{self, ChannelHttpHeaders},
-    utils::get_user_agent_from_source,
+    utils::{check_channel_drop, get_user_agent_from_source},
 };
 
 static NAME_REGEX: LazyLock<Regex> =
@@ -36,6 +36,11 @@ static HTTP_REFERRER_REGEX: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"http-referrer=(?P<referrer>.+)"#).unwrap());
 static HTTP_USER_AGENT_REGEX: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"http-user-agent=(?P<user_agent>.+)"#).unwrap());
+
+const MOVIE_PATHS: [&str; 4] = ["/movie/", "/movies/", "/series/", "/vod/"];
+const MOVIE_EXTENSIONS: [&str; 9] = [
+    ".mp4", ".mkv", ".avi", ".mov", ".m4v", ".webm", ".mpg", ".mpeg", ".wmv",
+];
 
 struct M3UProcessing {
     channel_line: Option<String>,
@@ -58,10 +63,15 @@ pub fn read_m3u8(mut source: Source, wipe: bool) -> Result<()> {
     let mut lines = reader.lines().enumerate();
     let mut sql = sql::get_conn()?;
     let mut channel_preserve: Vec<ChannelPreserve> = Vec::new();
+    let mut playlist_preserve: Vec<sql::PlaylistPreserve> = Vec::new();
+    let mut counts_before: HashMap<u8, usize> = HashMap::new();
     let tx = sql.transaction()?;
     if wipe {
+        counts_before = sql::count_channels_by_media_type(&tx, source.id.context("no source id")?)?;
         channel_preserve =
             sql::get_preserve(&tx, source.id.context("no source id")?).unwrap_or_default();
+        playlist_preserve =
+            sql::get_playlist_preserve(&tx, source.id.context("no source id")?)?;
         sql::wipe(&tx, source.id.context("no source id")?)?;
     } else {
         source.id = Some(sql::create_or_find_source_by_name(&tx, &source)?);
@@ -102,13 +112,23 @@ pub fn read_m3u8(mut source: Source, wipe: bool) -> Result<()> {
             ) {
                 processing.channel_headers_set = true;
             }
-        } else if !l1.trim().is_empty() {
+        } else if !l1.trim().is_empty() && !l1.trim().starts_with('#') {
             processing.last_non_empty_line = Some(l1);
         }
     }
     try_commit_channel(&mut processing, &tx);
+    let counts_after = sql::count_channels_by_media_type(&tx, processing.source_id)?;
+    if counts_after.is_empty() {
+        bail!("No channels were found in the playlist");
+    }
     if wipe {
+        check_channel_drop(&counts_before, &counts_after)?;
         sql::restore_preserve(&tx, source.id.context("no source id")?, channel_preserve)?;
+        sql::restore_playlist_preserve(
+            &tx,
+            source.id.context("no source id")?,
+            playlist_preserve,
+        )?;
     }
     sql::analyze(&tx)?;
     tx.commit()?;
@@ -172,9 +192,11 @@ fn commit_channel(
 
 pub async fn get_m3u8_from_link(source: Source, wipe: bool) -> Result<()> {
     let user_agent = get_user_agent_from_source(&source)?;
-    let client = reqwest::Client::builder().user_agent(user_agent).build()?;
+    let client = reqwest::Client::builder()
+        .user_agent(user_agent)
+        .build()?;
     let url = source.url.clone().context("Invalid source")?;
-    let mut response = client.get(&url).send().await?;
+    let mut response = client.get(&url).send().await.map_err(|e| e.without_url())?;
     if !response.status().is_success() {
         log::log(format!(
             "Failed to get m3u8 from link, status: {}",
@@ -291,12 +313,21 @@ fn get_channel_from_lines(
 }
 
 fn get_media_type(url: String) -> u8 {
-    let media_type = if url.ends_with(".mp4") || url.ends_with(".mkv") {
-        media_type::MOVIE
-    } else {
-        media_type::LIVESTREAM
-    };
-    return media_type;
+    let url = url.to_lowercase();
+    if url.contains("/live/") {
+        return media_type::LIVESTREAM;
+    }
+    if MOVIE_PATHS.iter().any(|path| url.contains(path)) {
+        return media_type::MOVIE;
+    }
+    let path = url.split('?').next().unwrap_or_default();
+    if MOVIE_EXTENSIONS
+        .iter()
+        .any(|ext| path.ends_with(ext) || url.ends_with(ext))
+    {
+        return media_type::MOVIE;
+    }
+    media_type::LIVESTREAM
 }
 
 #[cfg(test)]
@@ -304,11 +335,31 @@ mod test_m3u {
     use std::{env, time::Instant};
 
     use crate::{
-        m3u::{get_channel_from_lines, get_m3u8_from_link},
+        m3u::{get_channel_from_lines, get_m3u8_from_link, get_media_type},
+        media_type,
         types::Source,
     };
 
     use super::read_m3u8;
+
+    #[test]
+    fn test_get_media_type() {
+        for (url, expected) in [
+            ("http://a.b/movie/u/p/1.ts", media_type::MOVIE),
+            ("http://a.b/series/u/p/1", media_type::MOVIE),
+            ("http://a.b/1.mkv", media_type::MOVIE),
+            ("http://a.b/play/token.avi", media_type::MOVIE),
+            ("http://a.b/u/p/1", media_type::LIVESTREAM),
+            ("http://a.b/movies/1", media_type::MOVIE),
+            ("http://a.b/vod/1.m3u8", media_type::MOVIE),
+            ("http://a.b/1.MKV?token=a.b", media_type::MOVIE),
+            ("http://a.b/play?file=1.webm", media_type::MOVIE),
+            ("http://a.b/live/u/p/1.ts", media_type::LIVESTREAM),
+            ("http://a.b/live/u/p/1.mp4", media_type::LIVESTREAM),
+        ] {
+            assert_eq!(get_media_type(url.to_string()), expected);
+        }
+    }
 
     #[test]
     fn test_get_channel_from_lines() {

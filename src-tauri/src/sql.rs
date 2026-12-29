@@ -1,3 +1,4 @@
+use std::vec;
 use std::{collections::HashMap, sync::LazyLock};
 
 use crate::log::log;
@@ -1624,6 +1625,25 @@ pub fn update_source(source: Source) -> Result<()> {
     Ok(())
 }
 
+pub fn count_channels_by_media_type(
+    tx: &Transaction,
+    source_id: i64,
+) -> Result<HashMap<u8, usize>> {
+    let counts = tx
+        .prepare(
+            r#"
+              SELECT media_type, COUNT(*)
+              FROM channels
+              WHERE source_id = ?
+              AND series_id IS NULL
+              GROUP BY media_type
+            "#,
+        )?
+        .query_map(params![source_id], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<Result<HashMap<u8, usize>, rusqlite::Error>>()?;
+    Ok(counts)
+}
+
 pub fn wipe(tx: &Transaction, id: i64) -> Result<()> {
     delete_seasons_by_source(tx, id)?;
     delete_channels_by_source(tx, id)?;
@@ -1765,7 +1785,7 @@ pub fn restore_preserve(
                 params![
                     item.favorite,
                     item.last_watched,
-                    item.hidden,
+                    item.hidden.unwrap_or(false),
                     item.name,
                     source_id
                 ],
@@ -1928,4 +1948,166 @@ pub fn playlist_name_exists(name: &str) -> Result<bool> {
         )
         .optional()?
         .is_some())
+}
+
+/// A playlist entry, described by the channel's own details instead of its row
+/// id, because a source refresh deletes every channel and re-adds it under a new id.
+#[derive(Debug)]
+pub struct PlaylistPreserve {
+    playlist_id: i64,
+    name: String,
+    url: Option<String>,
+    stream_id: Option<i64>,
+    media_type: u8,
+}
+
+pub fn get_playlist_preserve(tx: &Transaction, source_id: i64) -> Result<Vec<PlaylistPreserve>> {
+    let entries = tx
+        .prepare(
+            r#"
+              SELECT pc.playlist_id, c.name, c.url, c.stream_id, c.media_type
+              FROM playlist_channels pc
+              JOIN channels c ON c.id = pc.channel_id
+              WHERE c.source_id = ?
+            "#,
+        )?
+        .query_map(params![source_id], |row| {
+            Ok(PlaylistPreserve {
+                playlist_id: row.get(0)?,
+                name: row.get(1)?,
+                url: row.get(2)?,
+                stream_id: row.get(3)?,
+                media_type: row.get(4)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, rusqlite::Error>>()?;
+    Ok(entries)
+}
+
+/// Puts channels back in their playlists after a refresh. Picks the closest match:
+/// same name and address, then same name and stream id, then same name, then same
+/// address (the provider renamed the channel).
+pub fn restore_playlist_preserve(
+    tx: &Transaction,
+    source_id: i64,
+    entries: Vec<PlaylistPreserve>,
+) -> Result<()> {
+    for entry in entries {
+        let channel_id: Option<i64> = tx
+            .query_row(
+                r#"
+                  SELECT id FROM (
+                    SELECT id, name = ?2 AS same_name, url IS ?3 AS same_url,
+                      (stream_id IS NOT NULL AND stream_id = ?4) AS same_stream
+                    FROM channels
+                    WHERE source_id = ?1 AND media_type = ?5
+                    AND (name = ?2 OR url = ?3)
+                  )
+                  ORDER BY same_name DESC, same_url DESC, same_stream DESC, id
+                  LIMIT 1
+                "#,
+                params![
+                    source_id,
+                    entry.name,
+                    entry.url,
+                    entry.stream_id,
+                    entry.media_type
+                ],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match channel_id {
+            Some(channel_id) => {
+                tx.execute(
+                    "INSERT OR IGNORE INTO playlist_channels (playlist_id, channel_id) VALUES (?, ?)",
+                    params![entry.playlist_id, channel_id],
+                )?;
+            }
+            None => log(format!(
+                "Playlist entry \"{}\" was not found after the refresh and was dropped",
+                entry.name
+            )),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod test_playlist_preserve {
+    use super::*;
+    use rusqlite::Connection;
+
+    fn add(tx: &Transaction, name: &str, url: &str, stream_id: i64, source_id: i64) -> i64 {
+        tx.execute(
+            "INSERT INTO channels (name, url, stream_id, media_type, source_id) VALUES (?, ?, ?, 0, ?)",
+            params![name, url, stream_id, source_id],
+        )
+        .unwrap();
+        tx.last_insert_rowid()
+    }
+
+    #[test]
+    fn test_playlists_survive_refresh() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            r#"
+              CREATE TABLE channels (id INTEGER PRIMARY KEY, name TEXT, url TEXT,
+                stream_id INTEGER, media_type INTEGER, source_id INTEGER);
+              CREATE TABLE playlists (id INTEGER PRIMARY KEY, name TEXT);
+              CREATE TABLE playlist_channels (
+                playlist_id INTEGER NOT NULL, channel_id INTEGER NOT NULL,
+                PRIMARY KEY (playlist_id, channel_id),
+                FOREIGN KEY (playlist_id) REFERENCES playlists(id) ON DELETE CASCADE,
+                FOREIGN KEY (channel_id) REFERENCES channels(id) ON DELETE CASCADE);
+              INSERT INTO playlists VALUES (1, 'a'), (2, 'b');
+            "#,
+        )
+        .unwrap();
+        let tx = conn.transaction().unwrap();
+        let other = add(&tx, "Same", "u/other", 1, 2);
+        let old = [
+            (1, add(&tx, "Same", "u/1", 1, 1)),
+            (2, add(&tx, "New address", "u/2.ts", 2, 1)),
+            (1, add(&tx, "Old name", "u/3", 3, 1)),
+            (1, add(&tx, "Twin", "u/4.ts", 4, 1)),
+            (1, add(&tx, "Gone", "u/9", 9, 1)),
+            (2, other),
+        ];
+        for (playlist, channel) in old {
+            tx.execute(
+                "INSERT INTO playlist_channels VALUES (?, ?)",
+                params![playlist, channel],
+            )
+            .unwrap();
+        }
+
+        let saved = get_playlist_preserve(&tx, 1).unwrap();
+        assert_eq!(saved.len(), 5);
+        tx.execute("DELETE FROM channels WHERE source_id = 1", []).unwrap();
+        let count = |tx: &Transaction| -> i64 {
+            tx.query_row("SELECT COUNT(*) FROM playlist_channels", [], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!(count(&tx), 1, "the refresh itself empties the playlists");
+
+        add(&tx, "Filler", "u/0", 100, 1);
+        let same = add(&tx, "Same", "u/1", 1, 1);
+        let new_address = add(&tx, "New address", "u/2.m3u8", 2, 1);
+        let renamed = add(&tx, "New name", "u/3", 3, 1);
+        add(&tx, "Twin", "u/5.m3u8", 5, 1);
+        let twin = add(&tx, "Twin", "u/4.m3u8", 4, 1);
+        restore_playlist_preserve(&tx, 1, saved).unwrap();
+
+        let mut got: Vec<(i64, i64)> = tx
+            .prepare("SELECT playlist_id, channel_id FROM playlist_channels")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        got.sort();
+        let mut expected = vec![(1, same), (2, new_address), (1, renamed), (1, twin), (2, other)];
+        expected.sort();
+        assert_eq!(got, expected);
+    }
 }

@@ -27,6 +27,11 @@
   </categories>
   <launchable type="desktop-id">io.github.oldgranola.open-tv.desktop</launchable>
   <releases>
+    <release version="1.9.4" date="2026-12-29">
+      <description>
+        <p>Merged the fixes from Fred TV 1.9.2 and later. Custom playlists now survive a source refresh. Playback errors show the real reason.</p>
+      </description>
+    </release>
     <release version="1.9.3" date="2026-12-06">
       <description>
         <p>GNOME 51 runtime, bundled mpv, ffmpeg and yt-dlp, own name in menu and panel.</p>

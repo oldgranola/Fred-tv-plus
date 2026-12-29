@@ -59,3 +59,21 @@ These changes were developed with the assistance of Claude (claude.ai,
 Anthropic) using the Model Context Protocol (MCP) filesystem integration, 
 which allowed Claude to read and edit source files directly. The architecture 
 decisions, code review, and testing were performed by the human author.
+
+---
+
+## 1.9.4: merge of Fred TV fixes, playlist refresh fix
+**Date:** December 2026
+
+- Merged Fredolx/open-tv from e62e580 up to d3797bc (Fred TV 1.9.2 plus the
+  high-CPU fix after it). Applied as a patch, because the two repositories no
+  longer share Git history.
+- **Playlists survive a source refresh** (`sql.rs`, `m3u.rs`, `xtream.rs`): a
+  refresh deletes and re-adds every channel, which used to empty the playlists.
+  Entries are now saved first and matched back by name, address or stream id.
+  Series episodes and channels the provider removed cannot be matched back.
+- **Playback errors show mpv's own message** (`mpv.rs`), with stream addresses
+  hidden because they contain the IPTV login.
+- Differs from Fred TV on purpose: certificate checks are only skipped for
+  channels with "ignore SSL" ticked, and the `.deb` launcher keeps
+  `WEBKIT_DISABLE_DMABUF_RENDERER=1`.

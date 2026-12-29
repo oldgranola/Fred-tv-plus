@@ -1,18 +1,21 @@
 use crate::settings::get_default_record_path;
 use crate::types::{AppState, ChannelHttpHeaders, Source};
-use crate::utils::{find_macos_bin, get_bin};
+use crate::utils::{find_macos_bin, get_bin, is_ts_stream};
 use crate::{log, sql};
 use crate::{media_type, settings::get_settings, types::Channel};
 use anyhow::{Context, Result};
 use chrono::Local;
 
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock, Mutex as StdMutex};
 use std::{env::consts::OS, path::Path, process::Stdio};
 use tauri::State;
-use tokio::sync::Mutex;
+use regex::Regex;
+use std::collections::VecDeque;
+use std::time::Duration;
 use tokio::{
-    io::{AsyncBufReadExt, BufReader},
+    io::{AsyncBufReadExt, AsyncRead, BufReader},
     process::Command,
+    sync::Mutex,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -27,12 +30,16 @@ const ARG_VOLUME: &str = "--volume=";
 const ARG_HTTP_HEADERS: &str = "--http-header-fields=";
 const ARG_USER_AGENT: &str = "--user-agent=";
 const ARG_IGNORE_SSL: &str = "--ytdl-raw-options=no-check-certificates=True";
-const ARG_PREFETCH_PLAYLIST: &str = "--prefetch-playlist=yes";
 const ARG_LOOP_PLAYLIST: &str = "--loop-playlist=inf";
+const ARG_RECONNECT: &str = r#"--stream-lavf-o=reconnect_on_network_error=1,reconnect_on_http_error="429,5xx",reconnect_delay_max=7"#;
+const RECONNECT_TS: &str = ",reconnect=1,reconnect_streamed=1,reconnect_at_eof=1";
+const ARG_DISABLE_CURL: &str = "--curl-enabled=no";
+const ARG_NO_TLS_VERIFY: &str = "--tls-verify=no";
 const ARG_HWDEC: &str = "--hwdec=auto";
 const ARG_GPU_NEXT: &str = "--vo=gpu-next";
 const ARG_GPU_PROFILE_HIGH_QUALITY: &str = "--profile=high-quality";
 const ARG_NO_RESUME_PLAYBACK: &str = "--no-resume-playback";
+const ARG_END_OF_OPTIONS: &str = "--";
 const MPV_BIN_NAME: &str = "mpv";
 const YTDLP_BIN_NAME: &str = "yt-dlp";
 const HTTP_ORIGIN: &str = "origin:";
@@ -40,10 +47,25 @@ const HTTP_REFERRER: &str = "referer:";
 static MPV_PATH: LazyLock<String> = LazyLock::new(|| get_bin(MPV_BIN_NAME));
 static YTDLP_PATH: LazyLock<String> = LazyLock::new(|| find_macos_bin(YTDLP_BIN_NAME));
 
+static HAS_CURL_OPTION: LazyLock<bool> = LazyLock::new(|| {
+    std::process::Command::new(MPV_PATH.as_str())
+        .args(["--no-config", ARG_DISABLE_CURL, "--version"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+});
+
+const MAX_ERROR_LINES: usize = 20;
+const OUTPUT_TIMEOUT: Duration = Duration::from_secs(1);
+static URL_REGEX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[a-z]+://\S+").unwrap());
+
 pub async fn play(
     channel: Channel,
     record: bool,
     record_path: Option<String>,
+    safe_mode: bool,
     state: State<'_, Mutex<AppState>>,
 ) -> Result<()> {
     eprintln!(
@@ -58,7 +80,7 @@ pub async fn play(
                 .ok()
         })
         .or(None);
-    let args = get_play_args(&channel, record, record_path, &source)?;
+    let args = get_play_args(&channel, record, record_path, safe_mode, &source)?;
     eprintln!("with args: {:?}", args);
 
     if let Some(source) = source.as_ref() {
@@ -67,11 +89,22 @@ pub async fn play(
             .map_err(|e| log::log(format!("{:?}", e)));
     }
 
-    let mut cmd = Command::new(MPV_PATH.clone())
-        .args(args)
+    let mut cmd = Command::new(MPV_PATH.clone());
+    cmd.args(args)
         .stdout(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()?;
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    #[cfg(target_os = "linux")]
+    cmd.env_remove(crate::utils::NVIDIA_FIX_WAYLAND_ENV_VAR);
+
+    let mut cmd = cmd.spawn()?;
+    let output = Arc::new(StdMutex::new(VecDeque::new()));
+    let readers = [
+        cmd.stdout.take().map(|s| collect_output(s, output.clone())),
+        cmd.stderr.take().map(|s| collect_output(s, output.clone())),
+    ];
+
     let token = CancellationToken::new();
     let channel_id = channel.id.context("no channel id")?;
     if let Some(source_id) = source.as_ref().and_then(|s| s.id) {
@@ -90,28 +123,10 @@ pub async fn play(
             if status.success() {
                 Ok(())
             } else {
-                let stdout = cmd.stdout.take();
-                if stdout.is_none() {
-                     Ok(())
-                } else {
-                    let stdout = stdout.context("no stdout")?;
-                    let mut error: String = String::new();
-                    let mut lines = BufReader::new(stdout).lines();
-                    let mut first = true;
-                    while let Some(line) = lines.next_line().await? {
-                        error += &line;
-                        if !first {
-                            error += "\n";
-                        } else {
-                            first = false;
-                        }
-                    }
-                    if error != "" {
-                        Err(anyhow::anyhow!(error))
-                    } else {
-                        Err(anyhow::anyhow!("Mpv encountered an unknown error"))
-                    }
+                for reader in readers.into_iter().flatten() {
+                    _ = tokio::time::timeout(OUTPUT_TIMEOUT, reader).await;
                 }
+                Err(anyhow::anyhow!(get_error_text(&output, &status.to_string())))
             }
         },
         _ = token.cancelled() => {
@@ -144,16 +159,13 @@ fn get_play_args(
     channel: &Channel,
     record: bool,
     record_path: Option<String>,
+    safe_mode: bool,
     source: &Option<Source>,
 ) -> Result<Vec<String>> {
     let mut args = Vec::new();
     let settings = get_settings()?;
     let headers = sql::get_channel_headers_by_id(channel.id.context("no channel id?")?)?;
-    args.push(channel.url.clone().context("no url")?);
     if channel.episode_num.is_some() {
-        for url in sql::find_all_episodes_after(channel)? {
-            args.push(url);
-        }
         args.push(ARG_NO_RESUME_PLAYBACK.to_string());
     }
     if channel.media_type != media_type::LIVESTREAM {
@@ -185,10 +197,21 @@ fn get_play_args(
     }
     args.push(format!("{}{}", ARG_TITLE, channel.name));
     args.push(ARG_MSG_LEVEL.to_string());
-    if channel.media_type == media_type::LIVESTREAM {
-        args.push(ARG_PREFETCH_PLAYLIST.to_string());
-        args.push(ARG_LOOP_PLAYLIST.to_string());
+    if *HAS_CURL_OPTION {
+        args.push(ARG_DISABLE_CURL.to_string());
     }
+    let mut reconnect = ARG_RECONNECT.to_string();
+    if channel.media_type == media_type::LIVESTREAM {
+        if !record {
+            args.push(ARG_LOOP_PLAYLIST.to_string());
+        }
+        let url = channel.url.as_deref().context("no url")?;
+        let source_url = source.as_ref().and_then(|s| s.url.as_deref());
+        if !safe_mode && is_ts_stream(url, source_url) {
+            reconnect.push_str(RECONNECT_TS);
+        }
+    }
+    args.push(reconnect);
     if let Some(volume) = settings.volume {
         args.push(format!("{ARG_VOLUME}{volume}"));
     }
@@ -201,6 +224,13 @@ fn get_play_args(
         #[cfg(target_os = "windows")]
         let mut params = winsplit::split(&mpv_params);
         args.append(&mut params);
+    }
+    args.push(ARG_END_OF_OPTIONS.to_string());
+    args.push(channel.url.clone().context("no url")?);
+    if channel.episode_num.is_some() {
+        for url in sql::find_all_episodes_after(channel)? {
+            args.push(url);
+        }
     }
     Ok(args)
 }
@@ -227,6 +257,7 @@ fn set_headers(
     if let Some(ignore_ssl) = headers.ignore_ssl {
         if ignore_ssl == true {
             args.push(ARG_IGNORE_SSL.to_string());
+            args.push(ARG_NO_TLS_VERIFY.to_string());
         }
     }
     if headers_vec.len() > 0 {
@@ -245,4 +276,87 @@ fn get_file_name() -> String {
     let current_time = Local::now();
     let formatted_time = current_time.format("%Y-%m-%d-%H-%M-%S").to_string();
     format!("{formatted_time}.mp4")
+}
+
+/// Reads mpv's messages while it runs, keeping only the last few lines. Reading
+/// continuously matters: if nobody reads, the pipe fills up and mpv freezes.
+fn collect_output(
+    stream: impl AsyncRead + Unpin + Send + 'static,
+    output: Arc<StdMutex<VecDeque<String>>>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut reader = BufReader::new(stream);
+        let mut line = Vec::new();
+        while reader.read_until(b'\n', &mut line).await.is_ok_and(|n| n > 0) {
+            let text = String::from_utf8_lossy(&line).trim().to_string();
+            line.clear();
+            if text.is_empty() {
+                continue;
+            }
+            let mut output = output.lock().unwrap();
+            if output.back() == Some(&text) {
+                continue;
+            }
+            if output.len() == MAX_ERROR_LINES {
+                output.pop_front();
+            }
+            output.push_back(text);
+        }
+    })
+}
+
+/// Stream addresses contain the IPTV login, so they are left out of the message.
+fn get_error_text(output: &StdMutex<VecDeque<String>>, status: &str) -> String {
+    let lines: Vec<String> = output.lock().unwrap().iter().cloned().collect();
+    if lines.is_empty() {
+        return format!("mpv failed: {status}");
+    }
+    URL_REGEX
+        .replace_all(&lines.join("\n"), "[stream address hidden]")
+        .to_string()
+}
+
+#[cfg(test)]
+mod test_mpv {
+    use super::*;
+
+    #[tokio::test]
+    async fn test_collect_output() {
+
+        let mut cmd = Command::new("sh")
+            .args(["-c", "echo 'Failed to open http://a.b/live/user/pass/1.ts.' >&2; echo 'HTTP error 460' >&2; exit 2"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let output = Arc::new(StdMutex::new(VecDeque::new()));
+        let reader = collect_output(cmd.stderr.take().unwrap(), output.clone());
+        let status = cmd.wait().await.unwrap();
+        reader.await.unwrap();
+        let text = get_error_text(&output, &status.to_string());
+        assert!(text.contains("HTTP error 460"));
+        assert!(!text.contains("pass"));
+
+        // Far more than a pipe can hold: this would freeze if it were not being read
+        let mut cmd = Command::new("seq")
+            .args(["1", "50000"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let output = Arc::new(StdMutex::new(VecDeque::new()));
+        let reader = collect_output(cmd.stdout.take().unwrap(), output.clone());
+        cmd.wait().await.unwrap();
+        reader.await.unwrap();
+        let lines = output.lock().unwrap();
+        assert_eq!(lines.len(), MAX_ERROR_LINES);
+        assert_eq!(lines.back().unwrap(), "50000");
+    }
+
+    #[test]
+    fn test_no_output() {
+        assert_eq!(
+            get_error_text(&StdMutex::new(VecDeque::new()), "exit status: 2"),
+            "mpv failed: exit status: 2"
+        );
+    }
 }
